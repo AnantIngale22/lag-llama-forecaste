@@ -6,7 +6,7 @@ from datetime import datetime
 np.random.seed(42)
 
 def generate_fixed_pas_data(
-    company_id=27,
+    company_id=1,
     num_physicians=50,
     months=24,
     start_date="2023-01-01"

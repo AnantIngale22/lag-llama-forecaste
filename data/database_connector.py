@@ -1,278 +1,147 @@
+import os
 import pandas as pd
-from sqlalchemy import create_engine, text
+import numpy as np
 import logging
-from config import Config
+from sqlalchemy import create_engine, text
+from typing import Optional
+from dotenv import load_dotenv
+
+load_dotenv()
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 class DatabaseConnector:
-    def __init__(self):
-        # Using your exact connection string
-        self.connection_string = f"postgresql+psycopg2://{Config.DB_USER}:{Config.DB_PASSWORD}@{Config.DB_HOST}:{Config.DB_PORT}/{Config.DB_NAME}"
-        self.engine = create_engine(self.connection_string)
-        logger.info("Database connector initialized with your credentials")
-    
-    def test_connection(self):
-        """Test database connection"""
+    def __init__(self, db_url: Optional[str] = None):
+        if db_url:
+            self.db_url = db_url
+        else:
+            host = os.getenv('DB_HOST', 'localhost')
+            port = os.getenv('DB_PORT', '5432')
+            name = os.getenv('DB_NAME', 'forecast_model')
+            user = os.getenv('DB_USER', 'anantingale')
+            password = os.getenv('DB_PASSWORD', '')
+            self.db_url = f"postgresql+psycopg2://{user}:{password}@{host}:{port}/{name}"
+        
         try:
-            with self.engine.connect() as conn:
-                result = conn.execute(text("SELECT 1"))
-                logger.info("✅ Database connection successful")
-                return True
+            self.engine = create_engine(self.db_url)
         except Exception as e:
-            logger.error(f"❌ Database connection failed: {e}")
-            return False
-    
-    def get_purchase_data(self, company_id, years=2, include_unlocked=True):
-        """Get historical purchase data for training"""
-        # Build query conditionally
-        where_conditions = ["pt.company_id = :company_id", "pt.created_at >= NOW() - INTERVAL ':years years'"]
-        
-        if not include_unlocked:
-            where_conditions.append("pt.is_locked = true")
-        
-        where_clause = " AND ".join(where_conditions)
-        
-        query = text(f"""
-        SELECT 
-            pt.company_id,
-            pt.customer_id as entity_id,
-            'PHYSICIAN' as entity_type,
-            DATE_TRUNC('month', pt.created_at) as timestamp,
-            SUM(pt.amount) as spend_amount,
-            COUNT(*) as transaction_count,
-            AVG(pt.amount) as avg_transaction_value,
-            c.customer_name as entity_name,
-            EXTRACT(YEAR FROM DATE_TRUNC('month', pt.created_at)) as year,
-            EXTRACT(MONTH FROM DATE_TRUNC('month', pt.created_at)) as month
-        FROM purchase_transactions pt
-        JOIN customers c ON pt.customer_id = c.id
-        WHERE {where_clause}
-        GROUP BY pt.company_id, pt.customer_id, DATE_TRUNC('month', pt.created_at), c.customer_name
-        ORDER BY timestamp, entity_id
-        """)
-        
+            logger.error(f"Failed to create database engine: {e}")
+            raise
+
+    def fetch_purchase_data(self, start_year: int = 2019, end_year: int = 2024) -> pd.DataFrame:
         try:
-            df = pd.read_sql(query, self.engine, params={"company_id": company_id, "years": years})
-            logger.info(f"📊 Loaded {len(df)} records for company_id {company_id} (include_unlocked: {include_unlocked})")
+            years = [str(y)[-2:] for y in range(start_year, end_year + 1)]
+            
+            query = text("""
+                SELECT
+                    pt.id,
+                    pt.company_id,
+                    pt.customer_id AS entity_id,
+                    pt.manufacturer_id,
+                    pt.amount::numeric AS spend_amount,
+                    pt.year,
+                    pt.quarter,
+                    pt.created_at,
+                    'Customer ' || pt.customer_id as customer_name,
+                    COALESCE(m.manufacturer_name, 'Manufacturer ' || pt.manufacturer_id) as manufacturer_name
+                FROM purchase_transactions pt
+                LEFT JOIN manufacturers m ON m.id = pt.manufacturer_id
+                WHERE pt.year = ANY(:years)
+                ORDER BY pt.customer_id, pt.created_at
+            """)
+            
+            df = pd.read_sql(query, self.engine, params={"years": years})
             
             if df.empty:
-                logger.warning(f"⚠️  No purchase data found for company_id {company_id}")
-                self._debug_company_data(company_id)
-                
-            return df
-        except Exception as e:
-            logger.error(f"Error loading purchase data: {e}")
-            return pd.DataFrame()
-    
-    def _debug_company_data(self, company_id):
-        """Debug method to check what data is available for a company_id"""
-        try:
-            # Check if this company_id exists in any table
-            logger.info(f"🔍 Debugging company_id: {company_id}")
-            
-            # Check purchase_transactions
-            tx_query = text("""
-            SELECT COUNT(*) as count, 
-                   MIN(created_at) as earliest, 
-                   MAX(created_at) as latest
-            FROM purchase_transactions 
-            WHERE company_id = :company_id
-            """)
-            tx_stats = pd.read_sql(tx_query, self.engine, params={"company_id": company_id})
-            logger.info(f"   Purchase transactions: {tx_stats.iloc[0]['count']} records")
-            logger.info(f"   Date range: {tx_stats.iloc[0]['earliest']} to {tx_stats.iloc[0]['latest']}")
-            
-            # Check customers
-            customer_query = text("SELECT COUNT(*) as count FROM customers WHERE company_id = :company_id")
-            customer_count = pd.read_sql(customer_query, self.engine, params={"company_id": company_id})
-            logger.info(f"   Customers: {customer_count.iloc[0]['count']}")
-            
-            # Check manufacturers
-            manufacturer_query = text("SELECT COUNT(*) as count FROM manufacturers WHERE company_id = :company_id")
-            manufacturer_count = pd.read_sql(manufacturer_query, self.engine, params={"company_id": company_id})
-            logger.info(f"   Manufacturers: {manufacturer_count.iloc[0]['count']}")
+                logger.warning(f"No data found for years {start_year}-{end_year}")
+                return pd.DataFrame()
+
+            return self._aggregate_features(df)
             
         except Exception as e:
-            logger.error(f"Error in debug: {e}")
-    
-    def get_manufacturer_data(self, company_id, include_unlocked=False):
-        """Get manufacturer-level data"""
-        where_conditions = ["pt.company_id = :company_id"]
-        if not include_unlocked:
-            where_conditions.append("pt.is_locked = true")
-        
-        where_clause = " AND ".join(where_conditions)
-        
-        query = text(f"""
-        SELECT 
-            pt.manufacturer_id as entity_id,
-            'MANUFACTURER' as entity_type,
-            DATE_TRUNC('month', pt.created_at) as timestamp,
-            SUM(pt.amount) as spend_amount,
-            COUNT(*) as transaction_count,
-            m.manufacturer_name as entity_name,
-            EXTRACT(YEAR FROM DATE_TRUNC('month', pt.created_at)) as year,
-            EXTRACT(MONTH FROM DATE_TRUNC('month', pt.created_at)) as month
-        FROM purchase_transactions pt
-        JOIN manufacturers m ON pt.manufacturer_id = m.id
-        WHERE {where_clause}
-        GROUP BY pt.manufacturer_id, DATE_TRUNC('month', pt.created_at), m.manufacturer_name
-        ORDER BY timestamp
-        """)
-        
-        try:
-            df = pd.read_sql(query, self.engine, params={"company_id": company_id})
-            logger.info(f"📊 Loaded {len(df)} manufacturer records for company_id {company_id}")
-            return df
-        except Exception as e:
-            logger.error(f"Error loading manufacturer data: {e}")
-            return pd.DataFrame()
-    
-    def get_product_data(self, company_id, include_unlocked=False):
-        """Get product-level data"""
-        where_conditions = ["pt.company_id = :company_id"]
-        if not include_unlocked:
-            where_conditions.append("pt.is_locked = true")
-        
-        where_clause = " AND ".join(where_conditions)
-        
-        query = text(f"""
-        SELECT 
-            pt.product_id as entity_id,
-            'PRODUCT' as entity_type,
-            DATE_TRUNC('month', pt.created_at) as timestamp,
-            SUM(pt.amount) as spend_amount,
-            SUM(pt.quantity) as total_quantity,
-            COUNT(*) as transaction_count,
-            p.product_name as entity_name,
-            p.product_type,
-            p.market_segment,
-            EXTRACT(YEAR FROM DATE_TRUNC('month', pt.created_at)) as year,
-            EXTRACT(MONTH FROM DATE_TRUNC('month', pt.created_at)) as month
-        FROM purchase_transactions pt
-        JOIN products p ON pt.product_id = p.id
-        WHERE {where_clause}
-        GROUP BY pt.product_id, DATE_TRUNC('month', pt.created_at), 
-                 p.product_name, p.product_type, p.market_segment
-        ORDER BY timestamp
-        """)
-        
-        try:
-            df = pd.read_sql(query, self.engine, params={"company_id": company_id})
-            logger.info(f"📊 Loaded {len(df)} product records for company_id {company_id}")
-            return df
-        except Exception as e:
-            logger.error(f"Error loading product data: {e}")
-            return pd.DataFrame()
-    
-    def get_available_companies(self):
-        """Get list of available company_ids that actually have data"""
-        query = text("""
-        SELECT DISTINCT pt.company_id, c.company_name
-        FROM purchase_transactions pt
-        LEFT JOIN companies c ON pt.company_id = c.id
-        WHERE pt.is_locked = true
-        ORDER BY pt.company_id
-        """)
-        
-        try:
-            companies = pd.read_sql(query, self.engine)
-            logger.info(f"Found {len(companies)} company_ids with purchase data")
-            return companies
-        except Exception as e:
-            logger.error(f"Error fetching companies with data: {e}")
-            
-            # Fallback: just get company_ids from purchase_transactions
-            fallback_query = text("""
-            SELECT DISTINCT company_id 
-            FROM purchase_transactions 
-            WHERE is_locked = true
-            ORDER BY company_id
-            """)
-            companies = pd.read_sql(fallback_query, self.engine)
-            companies['company_name'] = f"Company {companies['company_id']}"
-            return companies
-    
-    def get_company_name(self, company_id):
-        """Get company name by company_id"""
-        query = text("""
-        SELECT company_name 
-        FROM companies 
-        WHERE id = :company_id AND is_deleted = false
-        """)
-        
-        try:
-            result = pd.read_sql(query, self.engine, params={"company_id": company_id})
-            if not result.empty:
-                return result['company_name'].iloc[0]
-            else:
-                # If company not found in companies table, return generic name
-                return f"Company {company_id}"
-        except Exception as e:
-            logger.error(f"Error fetching company name: {e}")
-            return f"Company {company_id}"
-    
-    def get_all_company_ids(self):
-        """Get all company_ids that exist in the database (from any table)"""
-        try:
-            # Get company_ids from purchase_transactions
-            pt_companies = pd.read_sql("SELECT DISTINCT company_id FROM purchase_transactions ORDER BY company_id", self.engine)
-            
-            # Get company ids from companies table
-            companies_table = pd.read_sql("SELECT id as company_id FROM companies WHERE is_deleted = false ORDER BY id", self.engine)
-            
-            # Combine and deduplicate
-            all_companies = pd.concat([pt_companies, companies_table]).drop_duplicates().sort_values('company_id')
-            
-            logger.info(f"All company_ids in database: {list(all_companies['company_id'])}")
-            return all_companies
-        except Exception as e:
-            logger.error(f"Error getting all company_ids: {e}")
+            logger.error(f"Database error: {e}")
             return pd.DataFrame()
 
-    def get_sample_data(self, limit=5):
-        """Get sample data from all tables for debugging"""
+    def _aggregate_features(self, df: pd.DataFrame) -> pd.DataFrame:
         try:
-            logger.info("🔍 SAMPLE DATA FROM ALL TABLES:")
-            
-            # Sample from companies table (using id)
-            companies_sample = pd.read_sql("SELECT id, company_name FROM companies WHERE is_deleted = false LIMIT 3", self.engine)
-            logger.info("🏢 Companies table (id column):")
-            for _, row in companies_sample.iterrows():
-                logger.info(f"   ID: {row['id']}, Name: {row['company_name']}")
-            
-            # Sample from purchase_transactions (using company_id)
-            tx_sample = pd.read_sql(f"SELECT DISTINCT company_id FROM purchase_transactions LIMIT {limit}", self.engine)
-            logger.info("💰 Purchase transactions (company_id column):")
-            logger.info(f"   Unique company_ids: {list(tx_sample['company_id'])}")
-            
-            # Show sample transactions
-            sample_tx = pd.read_sql(f"""
-            SELECT company_id, customer_id, amount, created_at, is_locked 
-            FROM purchase_transactions 
-            ORDER BY created_at DESC 
-            LIMIT {limit}
-            """, self.engine)
-            logger.info("   Recent transactions:")
-            for _, tx in sample_tx.iterrows():
-                logger.info(f"      Company: {tx['company_id']}, Customer: {tx['customer_id']}, Amount: ${tx['amount']}")
-            
-            # Count records by company_id
-            counts = pd.read_sql("""
-            SELECT 
-                company_id,
-                COUNT(*) as transaction_count,
-                COUNT(CASE WHEN is_locked = true THEN 1 END) as locked_count
-            FROM purchase_transactions 
-            GROUP BY company_id
-            ORDER BY company_id
-            """, self.engine)
-            
-            logger.info("📊 Transactions by company_id:")
-            for _, row in counts.iterrows():
-                logger.info(f"   Company {row['company_id']}: {row['transaction_count']} total, {row['locked_count']} locked")
+            df["year_full"] = df["year"].apply(lambda y: int("20" + y) if len(y) == 2 else int(y))
+            df["month_from_date"] = df["created_at"].dt.month
+            df["timestamp"] = pd.to_datetime(
+                df.apply(lambda x: f"{x['year_full']}-{x['month_from_date']:02d}-01", axis=1)
+            )
+
+            agg = df.groupby(["entity_id", "timestamp", "company_id"], as_index=False).agg(
+                spend_amount=("spend_amount", "sum"),
+                n_transactions=("id", "count"),
+                manufacturer_name=("manufacturer_name", "first"),
+                customer_count=("customer_id", "nunique"),
+            )
+
+            agg["time_idx"] = agg.groupby("entity_id").cumcount().astype(int)
+            agg = agg.sort_values(["entity_id", "timestamp"]).reset_index(drop=True)
+
+            return agg
             
         except Exception as e:
-            logger.error(f"Error getting sample data: {e}")
+            logger.error(f"Aggregation error: {e}")
+            return df
+
+    def test_connection(self) -> bool:
+        try:
+            with self.engine.connect() as conn:
+                conn.execute(text("SELECT 1"))
+            return True
+        except Exception as e:
+            logger.error(f"Connection test failed: {e}")
+            return False
+
+    def get_available_companies(self) -> pd.DataFrame:
+        try:
+            query = text("""
+                SELECT DISTINCT 
+                    company_id,
+                    'Company ' || company_id as company_name,
+                    COUNT(*) as transaction_count
+                FROM purchase_transactions
+                GROUP BY company_id
+                ORDER BY company_id
+            """)
+            return pd.read_sql(query, self.engine)
+        except Exception as e:
+            logger.error(f"Failed to get companies: {e}")
+            return pd.DataFrame()
+
+    def get_purchase_data(self, company_id: int) -> pd.DataFrame:
+        try:
+            data = self.fetch_purchase_data(2019, 2024)
+            company_data = data[data['company_id'] == company_id]
+            logger.info(f"Training data for company {company_id}: {len(company_data)} rows")
+            return company_data
+        except Exception as e:
+            logger.error(f"Failed to get purchase data: {e}")
+            return pd.DataFrame()
+
+    def verify_actuals_mapping(self, company_id: int):
+        try:
+            query = text("""
+                SELECT 
+                    COUNT(*) as total_transactions,
+                    COUNT(DISTINCT customer_id) as unique_customers,
+                    SUM(amount::numeric) as total_spend
+                FROM purchase_transactions 
+                WHERE company_id = :company_id AND year = '25'
+            """)
+            
+            with self.engine.connect() as conn:
+                result = conn.execute(query, {"company_id": company_id})
+                row = result.fetchone()
+                
+            return {
+                "total_2025_transactions": row[0] if row else 0,
+                "unique_2025_customers": row[1] if row else 0,
+                "total_2025_spend": float(row[2]) if row and row[2] else 0.0
+            }
+        except Exception as e:
+            logger.error(f"Error verifying actuals: {e}")
+            return {"error": str(e)}
